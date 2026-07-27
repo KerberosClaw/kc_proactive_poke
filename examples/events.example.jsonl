@@ -1,3 +1,4 @@
 {"schema_version":1,"received_at":"2026-01-01T09:00:12.345Z","kind":"arrival","name":"公司","at":"2026-01-01T09:00:00+08:00"}
 {"schema_version":1,"received_at":"2026-01-01T18:30:05.000Z","kind":"departure","name":"公司","at":"2026-01-01T18:30:00+08:00","dwell_s":34200}
 {"schema_version":1,"received_at":"2026-01-01T20:15:00.000Z","kind":"weather_alert","name":"大雨特報","at":"2026-01-01T20:14:00+08:00","headline":"外面開始下大雨了"}
+{"schema_version":2,"received_at":"2026-01-01T12:40:03.000Z","kind":"arrival","name":null,"at":"2026-01-01T12:38:00+08:00","visit_id":1234,"decision_status":"unresolved","reason_code":"insufficient_live_evidence","evidence_count":0,"policy_version":1}
