@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.DS_Store
+# 執行期產物：狀態、紀錄、各來源倒出來的快照
+state/
+*.local.json
+
+# 站點專屬禁用詞（那些字本身就是要防的東西，不能入庫）
+.leakdeny

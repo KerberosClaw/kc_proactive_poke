@@ -1,0 +1,6 @@
+# 語言偵測：讓 GitHub 把這個 repo 算成 Python，不要被 shell 測試帶偏
+*.sh linguist-language=Shell
+tests/* linguist-detectable=false
+examples/* linguist-detectable=false
+docs/* linguist-documentation=true
+*.plist linguist-generated=true

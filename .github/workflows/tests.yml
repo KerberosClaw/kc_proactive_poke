@@ -1,0 +1,32 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  regression:
+    # 測試會用到 launchctl / plutil 的假替身與 macOS 的路徑慣例
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 沒有第三方相依（有的話這步就該紅）
+        run: python3 scripts/check_stdlib_only.py
+
+      - name: 回歸測試
+        run: |
+          fail=0
+          for f in tests/run_poketest*.sh; do
+            echo "── $f"
+            bash "$f" || fail=1
+          done
+          exit $fail
+
+      - name: 外洩掃描
+        run: python3 scripts/leak_scan.py

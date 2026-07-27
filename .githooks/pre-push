@@ -1,0 +1,10 @@
+#!/bin/bash
+# 推之前擋一次外洩。啟用：git config core.hooksPath .githooks
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+echo "→ 外洩掃描"
+python3 scripts/leak_scan.py || {
+  echo "🔴 掃到疑似私域內容，已擋下推送。"
+  echo "   確定是誤報就在該行加 leakscan:allow 並寫明理由。"
+  exit 1
+}

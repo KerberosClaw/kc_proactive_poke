@@ -1,0 +1,104 @@
+{
+  "_comment": "蒐料設定範本。複製一份、把 /Users/YOURNAME/... 換成你自己的絕對路徑。純本地讀、不碰網路、不碰 git。",
+  "schema_version": 1,
+  "_pacing_comment": "頻率調參單一來源（ROADMAP §4）。優先序 env > 此區塊 > 內建預設；plist 別再塞 POKE_*_MIN 之類，env 在上會讓這裡靜默失效。每次 tick 重讀 → 改完下一輪生效、免重載 launchd。🔴 心跳 30 分把間隔量化成 30 的倍數：實際頻率 = ceil(間隔/30)*30，故 31–60 全等於 60 分。",
+  "pacing": {
+    "quiet_start_h": 3,
+    "quiet_end_h": 6,
+    "min_gap_min": 40,
+    "eval_gap_min": 40,
+    "daily_floor": 12,
+    "daily_ceiling": 30,
+    "event_daily_max": 10,
+    "event_gap_min": 20
+  },
+  "_gate_comment": "決策模型要用哪個模型、多少 reasoning effort。空＝不帶參數、沿用 CLI 預設。改這裡一個欄位、下一輪就生效，不用碰 launchd。",
+  "gate": {
+    "model": "",
+    "effort": ""
+  },
+  "total_budget_bytes": 20480,
+  "sources": [
+    {
+      "id": "work_journal",
+      "reader": "local_journal_daily",
+      "dir": "/Users/YOURNAME/dev/work_wiki/journal",
+      "days": [
+        "today",
+        "tomorrow"
+      ],
+      "head_lines": 3,
+      "tail_bytes": 3072,
+      "priority": 10
+    },
+    {
+      "id": "life_diary",
+      "reader": "wiki_entries_latest",
+      "dir": "/Users/YOURNAME/dev/life_wiki/raw/entries",
+      "n": 2,
+      "byte_cap": 3072,
+      "priority": 6
+    },
+    {
+      "id": "life_people",
+      "reader": "wiki_people_recent",
+      "dir": "/Users/YOURNAME/dev/life_wiki/people",
+      "n": 2,
+      "byte_cap": 3072,
+      "priority": 5
+    },
+    {
+      "id": "open_slots",
+      "reader": "notes_open_slots",
+      "dir": "/Users/YOURNAME/dev/life_wiki/people",
+      "patterns": [
+        "待補"
+      ],
+      "n": 2,
+      "byte_cap": 3072,
+      "priority": 7
+    },
+    {
+      "id": "persona_journal",
+      "reader": "persona_journal_summaries",
+      "dir": "/Users/YOURNAME/dev/persona_wiki/journal",
+      "n": 5,
+      "byte_cap": 1024,
+      "priority": 4
+    },
+    {
+      "id": "ig_status",
+      "reader": "ig_status",
+      "file": "/Users/YOURNAME/dev/imagegen/characters/CHARNAME/social/posts.md",
+      "section": "## 公開（FB / IG）",
+      "max_remind_per_day": 2,
+      "priority": 8
+    },
+    {
+      "id": "location",
+      "reader": "location_context",
+      "file": "/Users/YOURNAME/dev/kc_wherebear/bridge/out/wherebear_location.json",
+      "now_within_min": 15,
+      "drop_after_min": 120,
+      "priority": 5
+    },
+    {
+      "id": "session",
+      "reader": "session_tail",
+      "project_dir": "/Users/YOURNAME/.claude/projects/-Users-YOURNAME-dev-persona-pack",
+      "n": 30,
+      "byte_cap": 36000,
+      "priority": 9
+    },
+    {
+      "id": "calendar",
+      "reader": "calendar_events",
+      "file": "/Users/YOURNAME/.claude/persona_cal_snapshot.json",
+      "stale_after_min": 240,
+      "priority": 7
+    }
+  ],
+  "_sources_comment": "加一個語料源＝(1) 在 poke_sources/ 放一支模組 (2) 這個陣列加一列。核心不用改、提示詞不用改、驗證不用改——模組自己宣告 reader 名、欄位規格、以及「這種料可以怎麼拿來戳」。",
+  "_session_comment": "session（活體對話尾巴）以前不在這個陣列裡：名字掛在註冊表、實際卻走環境變數那條後門，設定寫了沒有作用。現在它是正常的一列。不列它也還能跑——心跳會退回讀環境變數 PERSONA_PROJECT_DIR（既有安裝就是這樣），但撈料工具就看不到對話。",
+  "_example_comment": "⚠️ 下面這些來源是**範例**，反映的是原作者自己的筆記結構。你的筆記長得不一樣是正常的——刪掉用不到的、照著 poke_sources/ 裡任何一支的形狀寫你自己的。"
+}

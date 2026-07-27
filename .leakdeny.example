@@ -1,0 +1,9 @@
+# 站點專屬的禁用詞：真名、化名、機器名、私有專案代號、常去的地點…
+# 一行一個。複製成 .leakdeny（gitignored）再填。
+#
+# 為什麼不直接寫進 leak_scan.py：那些字本身就是要防的東西，寫進去等於自己外洩。
+#
+# 範例（把下面刪掉、換成你自己的）：
+# 王小明
+# my-laptop-name
+# internal-project-codename

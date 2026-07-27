@@ -1,0 +1,19 @@
+{
+  "_comment": "位置來源要倒出的形狀。你自己的位置平台把資料寫成這樣，location_context 就讀得到。原子寫入（暫存檔 + rename），下游才不會讀到半截。",
+  "meta": { "fetched_at": "2026-01-01T12:05:00+08:00", "schema_version": 1 },
+  "current": {
+    "_comment": "抓不到就整個給 null。resolved_name 是解析過的地名——決策模型只看名字，不看座標。",
+    "lat": 0.0,
+    "lng": 0.0,
+    "accuracy": 0.0,
+    "captured_at": "2026-01-01T12:00:00+08:00",
+    "resolved_name": "家"
+  },
+  "today": {
+    "date": "2026-01-01",
+    "tz": "Asia/Taipei",
+    "stays": [
+      { "name": "家", "from": "2026-01-01T00:00:00+08:00", "to": "2026-01-01T08:20:00+08:00", "confidence": 0.9 }
+    ]
+  }
+}

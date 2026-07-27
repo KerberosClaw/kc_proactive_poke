@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  persona proactive poke — LaunchAgent 範本
+  install.sh 會把 @@...@@ 佔位符換成該機實際絕對路徑後，寫進
+  ~/Library/LaunchAgents/@@LABEL@@.plist。
+  直接改這檔沒用 —— 改完要重跑 install.sh 才會生效。
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>@@LABEL@@</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>@@PYTHON@@</string>
+        <string>@@SCRIPT@@</string>
+    </array>
+
+    <!-- 每 30 分跑一次（spec 心跳）。launchd 撐得過重啟，勝過常駐 daemon。 -->
+    <key>StartInterval</key>
+    <integer>1800</integer>
+
+    <!-- 開機/load 時先跑一次 -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- launchd 啟動 poke_tick 的 cwd：用**穩定必存在**的目錄（$HOME）。
+         不可用 state 目錄——它會被 PURGE/清除，屆時 launchd chdir 失敗→poke_tick 連自建目錄/告警都沒機會→永久靜默。
+         gate claude -p 的 cwd 另由 env POKE_CLAUDE_CWD 指定（見下），與此分離。 -->
+    <key>WorkingDirectory</key>
+    <string>@@LAUNCH_CWD@@</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <!-- launchd 預設無 LANG（C locale）→ 明設 UTF-8，確保 Python argv 傳 CJK / 子行程都穩 -->
+        <key>LANG</key>
+        <string>en_US.UTF-8</string>
+        <key>PATH</key>
+        <string>@@PATH@@</string>
+        <key>PERSONA_PROJECT_DIR</key>
+        <string>@@PROJECT_DIR@@</string>
+        <key>POKE_STATE_DIR</key>
+        <string>@@STATE_DIR@@</string>
+        <key>POKE_SYSTEM_PROMPT</key>
+        <string>@@SYS_PROMPT@@</string>
+        <key>POKE_NOTIFY_CMD</key>
+        <string>@@POKE_NOTIFY_CMD@@</string>
+        <key>CLAUDE_BIN</key>
+        <string>@@CLAUDE_BIN@@</string>
+        <key>POKE_CLAUDE_CWD</key>
+        <string>@@CLAUDE_CWD@@</string>
+        <!-- 蒐料層 config（JSON 絕對路徑）；空＝停用蒐料、只用 session 尾巴 -->
+        <key>POKE_CORPUS_CONFIG</key>
+        <string>@@CORPUS_CONFIG@@</string>
+        <!-- gate model / reasoning effort（使用者定：Opus 4.8 / xhigh） -->
+        <key>POKE_MODEL</key>
+        <string>@@MODEL@@</string>
+        <key>POKE_EFFORT</key>
+        <string>@@EFFORT@@</string>
+    </dict>
+
+    <!-- log 放**穩定路徑**（不放可被清的 state dir）：state dir 被刪時 launchd 仍能開 log、job 照起、poke_tick 自建 state dir 自癒 -->
+    <key>StandardOutPath</key>
+    <string>@@LOG_OUT@@</string>
+    <key>StandardErrorPath</key>
+    <string>@@LOG_ERR@@</string>
+
+    <!-- 心跳型任務、不需要掛掉自動重拉（下個 interval 自然再跑） -->
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
