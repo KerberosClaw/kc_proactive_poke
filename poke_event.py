@@ -2,25 +2,43 @@
 """
 persona proactive poke — 事件決策模型（到達／離開命名地點）
 
-跟輪詢決策模型（poke_tick.py）的分工：
-  輪詢決策模型：每 30 分被 launchd 叫醒、自己找話題
+跟心跳決策模型（poke_tick.py）的分工：
+  心跳決策模型：每 30 分被 launchd 叫醒、自己找話題
   事件決策模型：被 event bridge 在「到達／離開命名地點」當下叫醒、只講這件事
 
 **共用安全骨架、不共用判斷邏輯**：
   共用 → 同一把 poke.lock、同一份當日 log（ceiling 與去重的帳）、安靜時段、熔斷、
          at-most-once（送前先落 last_send）、`POKE:` fail-safe、送出管道、人格聲音
   自己的 → 事件新鮮度、同地點冷卻、自己的每日額度與最小間隔、事件專屬的提問框架
+  **不吃** → 短窗密度（burst_blocked），理由見下
 
-為什麼共用 log 不會造成「假 cooldown」：輪詢決策模型從歷史拿三樣東西——今天發幾則（總量）、
+為什麼事件不吃短窗密度（BURST_WINDOW_H=4h／BURST_MAX=3）：那個籃子是心跳決策模型的節奏在填的。
+心跳每 40 分就想講一次，四小時的窗裡它自己就把三格用滿——實測 2026-08-03 上午 06:03／07:04／
+08:04 之後，09 點那格沒有 poke，正是同一道閘門把心跳自己也擋了一次。事件決策模型被迫共用同一個
+籃子，位子就永遠是滿的：實測 `last_event_send_ts` 從 07-30 18:14 卡到 08-03 一動也沒動，
+期間位置事件照常落檔、水位照常推進，每一則都停在這道閘門前，**連模型都沒被叫過**。
+（那天 11:56 到達事件進來時，窗內是 08:04／10:05／11:06 剛好 3 則。）
+
+拿掉它不等於沒有節制：事件本來就有自己的每日額度（EVENT_DAILY_MAX）與最小間隔
+（EVENT_GAP_MIN），加上同地點冷卻（SAME_PLACE_MIN）與新鮮度（FRESH_MIN），共用的
+DAILY_CEILING 也還在。burst 的 fail-safe 那一半（台帳讀不到就擋）也沒掉——上一道
+`sends_today` 的 ERROR 分支已經涵蓋同一件事。
+
+⚠️ 已知代價：短窗密度原本**順帶**擋住「事件緊接在心跳後面發出」。拿掉之後，事件有可能在
+心跳剛講完的一分鐘內再送一則（EVENT_GAP_MIN 只比對事件自己上一則，比不到心跳那支）。
+要收斂就是讓那道間隔改看共用的 last_send——但那會讓「不同地點可以立刻連發」不再成立
+（`tests/run_poketest11.sh` 的 E4b 正是鎖這條），屬於另一次拍板，這次刻意沒做。
+
+為什麼共用 log 不會造成「假 cooldown」：心跳決策模型從歷史拿三樣東西——今天發幾則（總量）、
 今天講過什麼（去重素材）、上次有人發話是何時（min-gap）。前兩者共用是**我們要的**（免得
-輪詢決策模型等一下又講一次「你到公司啦」）；第三者共用也是對的（你剛被講過話）。
+心跳決策模型等一下又講一次「你到公司啦」）；第三者共用也是對的（你剛被講過話）。
 
 為什麼不在 log 行裡加「哪個決策模型發的」標記：`ENTRY_RE` 是 `^(ts)\t(.*)$`，第三個 tab 欄位
-會被吃進訊息本文、污染餵給輪詢決策模型的去重素材，還會被 append_poke 原樣重寫回檔案。
+會被吃進訊息本文、污染餵給心跳決策模型的去重素材，還會被 append_poke 原樣重寫回檔案。
 帳改走本檔自己的狀態檔，對既有解析器零風險。
 
-為什麼不另立 system prompt：人格聲音是單一真相（poke_system_prompt.md ＋ 選配的
-聲音細則），兩個決策模型該是同一個人格；差異只在「這次要講什麼」，那屬於提問、不屬於人格。
+為什麼不另立 system prompt：人格聲音是 SSOT（poke_system_prompt.md ＋ 人格那邊的
+voice_spec.md），兩個決策模型該是同一隻熊；差異只在「這次要講什麼」，那屬於提問、不屬於人格。
 
 🔴 永不持金鑰：event bridge 以 clearEnv 起這支，本檔開機再自己斷言一次（雙保險——
    不變式該自我防衛，不是靠上游的註解）。
@@ -171,7 +189,8 @@ def build_event_prompt(ev: dict, dt: datetime, count: int, prev_msgs: list[str],
     if ago is not None:
         headline += f"（約 {ago} 分鐘前）"
 
-    dedup = "\n".join(f"- {m}" for m in prev_msgs) or "（今天還沒敲過）"
+    # 去重素材與心跳決策模型同一份、同一種排版（帶相對時間）——共用帳就該共用呈現
+    dedup = "\n".join(pt._dedup_line(x, dt) for x in prev_msgs) or "（近期還沒敲過）"
     if y_msgs:
         dedup += "\n昨天敲過的：\n" + "\n".join(f"- {m}" for m in y_msgs[-6:])
     corpus = (corpus_text or "").strip() or "（本次沒有可用的額外脈絡）"
@@ -241,16 +260,20 @@ def run() -> int:
     if my_last is not None and 0 <= (dt - my_last).total_seconds() < pt.EVENT_GAP_MIN * 60:
         return 0
 
-    # 共用總天花板
-    count, _log_last, prev_msgs = pt.read_today(dt)
+    # 共用總天花板（讀台帳、不讀 log —— 同心跳決策模型，理由見 poke_tick 台帳那段）
+    count, acct = pt.sends_today(dt)
+    if acct == "ERROR":
+        pt.log_failure(dt, "[EVENT][LEDGER-UNREADABLE] 送出台帳讀不到 → 本輪停送")
+        return 0
     if count >= pt.DAILY_CEILING:
         return 0
+    # 🔴 刻意不吃 burst_blocked（短窗密度 BURST_WINDOW_H/BURST_MAX）—— 見檔頭「為什麼事件不吃短窗密度」。
+    prev_msgs = [(ts, m) for ts, m in pt.read_recent(dt, pt.DEDUP_WINDOW_H)]
 
     # 蒐料：共用同一份 config、同一個 gather（不另開來源、不進註冊表）
     corpus_text, ig, _ = pt._gather_dry(dt) if pt.POKE_CORPUS_CONFIG else ("", {}, 2)
-    y_msgs = pt.read_today(dt - timedelta(days=1))[2]
 
-    out = pt.run_claude(build_event_prompt(ev, dt, count, prev_msgs, y_msgs, corpus_text))
+    out = pt.run_claude(build_event_prompt(ev, dt, count, prev_msgs, None, corpus_text))
     if out is None:
         pt.bump_error_and_maybe_alert(dt)
         return 0
@@ -286,7 +309,7 @@ def run() -> int:
 def main() -> int:
     pt._ensure_state_dir()
     try:
-        lf = open(pt.LOCK_FILE, "w")
+        lf = pt.open_lock(pt.LOCK_FILE)
     except OSError:
         return 0
     try:

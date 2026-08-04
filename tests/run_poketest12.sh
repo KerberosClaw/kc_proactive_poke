@@ -150,6 +150,38 @@ tail_lines = "\n".join("\n".join(b.lines) for r in res_s.sources for b in r.out.
 p_tail = pt.build_prompt([], 0, None, NOW, [], "", None, None, None, [], "", tail_lines)
 ck(p_tail.count("你跟他最近的真實對話") == 1, "S5 對話段標題只出現一次（不重複）")
 ck("在幹嘛" in p_tail and "改 code" in p_tail, "S6 對話內容有進提示詞")
+import poke_sources.session as pt_session
+
+# ---- T 對話帶時間戳（決策模型原本只知道現在幾點、不知道每則講於何時 → 只能猜）----
+# 錨：2026-07-28 決策模型把 18:22 的訊息說成「中午」。prompt 第一行本來就有現在時間，
+# 缺的是每一則的時間戳；`.jsonl` 本來就有 timestamp，是組行的時候被丟掉了。
+proj_t = TMP / "proj_t"; proj_t.mkdir()
+(proj_t / "a.jsonl").write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in [
+    {"type": "user", "message": {"role": "user", "content": "昨天那則"},
+     "timestamp": "2026-07-26T10:22:00+08:00"},
+    {"type": "user", "message": {"role": "user", "content": "今天傍晚那則"},
+     "timestamp": "2026-07-27T18:22:00+08:00"},
+    {"type": "assistant", "message": {"role": "assistant", "content": "沒有時間戳那則"}},
+]), encoding="utf-8")
+cfg_t = {"schema_version": 1, "total_budget_bytes": 20480,
+         "sources": [{"id": "sess", "reader": "session_tail", "project_dir": str(proj_t),
+                      "n": 30, "priority": 9}]}
+res_t = c.collect(cfg_t, NOW)          # NOW = 2026-07-27 14:00 台灣
+ck("[user 18:22] 今天傍晚那則" in res_t.tail, "T1 當天只印 HH:MM")
+ck("[user 07-26 10:22] 昨天那則" in res_t.tail, "T2 非當天補日期（跨午夜不會被讀成今天）")
+ck("時間不明" in res_t.tail, "T3 沒有時間戳 → 明講不明，不猜")
+ck("18:22" not in res_t.tail.split("昨天那則")[0], "T4 兩則的時間沒有互相污染")
+
+# T5 UTC 時間戳要換算成台灣（活體 transcript 的 timestamp 常是 Z 結尾）
+ck(pt_session.fmt_line("user", "x", "2026-07-27T02:22:00Z", NOW) == "[user 10:22] x",
+   "T5 UTC 換算台灣（+8）")
+ck(pt_session.fmt_line("user", "x", "壞掉的字串", NOW) == "[user 時間不明] x", "T6 壞時間戳不炸")
+ck(pt_session.fmt_line("user", "x", None, None) == "[user 時間不明] x", "T7 now 缺也不炸")
+
+# T8 心跳自己讀那條 fallback 路徑（設定沒列 session_tail 的既有安裝）格式要一樣
+tail_raw = pt_session.read_turns(proj_t / "a.jsonl", 30)
+p_fb = pt.build_prompt(tail_raw, 0, None, NOW, [])
+ck("[user 18:22] 今天傍晚那則" in p_fb, "T8 fallback 路徑同格式（兩條路不分岔）")
 
 # ---------------------------------------------------------------- E 事件契約：新事件源零改動
 sys.path.insert(0, SRC)
@@ -231,9 +263,16 @@ ck(rc.health["cal"] == "OK" and "行事曆（今天）" in rc.context, "K11 整�
 ck(len(rc.angles) == 1 and "行事曆" in rc.angles[0], "K12 角度自動進決策模型選項")
 
 # ---------------------------------------------------------------- C 撈料工具
+# 🔴 C 段跟上面各段不同：它用 subprocess 另起 persona_corpus.py，那支拿的是**真實今天**、
+# 不是這裡凍結的 NOW。所以 fixture 不能沿用 jdir（裡面只有 20260727.md）——沿用的話這兩條
+# 只有在 2026-07-27 當天會綠、隔天起永久紅（2026-07-28 起實際紅了兩天才被發現）。
+cli_jdir = TMP / "journal_cli"; cli_jdir.mkdir()
+(cli_jdir / f"{datetime.now(TW).strftime('%Y%m%d')}.md").write_text(
+    "今天在改蒐料層\n卡在預算分配\n", encoding="utf-8")
+
 cfg_cli = TMP / "cfg_cli.json"
 cfg_cli.write_text(json.dumps({"schema_version": 1, "total_budget_bytes": 20480, "sources": [
-    {"id": "wj", "reader": "local_journal_daily", "dir": str(jdir), "days": ["today"], "priority": 10},
+    {"id": "wj", "reader": "local_journal_daily", "dir": str(cli_jdir), "days": ["today"], "priority": 10},
     {"id": "broken", "reader": "wiki_entries_latest", "dir": "/nonexistent/zzz", "priority": 1},
 ]}, ensure_ascii=False), encoding="utf-8")
 env = dict(os.environ, POKE_CORPUS_CONFIG=str(cfg_cli))

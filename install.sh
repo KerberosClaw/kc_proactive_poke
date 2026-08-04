@@ -82,8 +82,10 @@ fi
 
 # ---- corpus 蒐料層 config（選配；設了就驗 schema + 收緊權限）+ gate model/effort ----
 CORPUS_CONFIG="${POKE_CORPUS_CONFIG:-}"
-GATE_MODEL="${POKE_MODEL:-claude-opus-4-8}"
-GATE_EFFORT="${POKE_EFFORT:-xhigh}"
+# 🔴 gate 的 model / effort **刻意不進 plist**：優先序是 env > 設定 JSON > 內建預設，
+# plist 一旦填了就會永遠蓋掉 JSON 的 `gate` 區塊 —— 之後改 JSON 換模型會**靜默無效**，
+# 而且從行為上看不出來（2026-07-29：ROADMAP 早就寫「已移除」，這裡卻還在填 claude-opus-4-8；
+# 目標機 那次剛好沒被填到才沒中招）。要換模型改 JSON，下一輪 tick 生效。
 # 重裝保護：舊安裝已啟用蒐料、本次 env **未設**（≠顯式設空）→ die（防例行重裝忘帶 env 靜默關掉整層）
 if [ -f "$PLIST_DST" ] && [ -z "$CORPUS_CONFIG" ] && [ -z "${POKE_CORPUS_CONFIG+x}" ]; then
     OLD_CORPUS="$(plutil -extract "EnvironmentVariables.POKE_CORPUS_CONFIG" raw "$PLIST_DST" 2>/dev/null || true)"
@@ -118,7 +120,7 @@ echo "==================== 安裝計畫（D2 gate 已確認）==================
 echo "  排程 script : $SCRIPT ｜ persona pin : $PERSONA_PROJECT_DIR"
 echo "  launchd cwd : ${LAUNCH_CWD}（穩定）｜ gate cwd : ${CLAUDE_CWD}（須 claude 已信任、≠ 活體 cwd）"
 echo "  claude/kc   : $CLAUDE_BIN | $POKE_NOTIFY_CMD ｜ log : $LOG_OUT"
-echo "  gate model  : ${GATE_MODEL} / effort ${GATE_EFFORT} ｜ corpus : ${CORPUS_CONFIG:-（停用）}"
+echo "  gate model  : 由蒐料 config 的 gate 區塊決定（plist 不填、免得蓋掉）｜ corpus : ${CORPUS_CONFIG:-（停用）}"
 echo "  LaunchAgent : ${PLIST_DST}（每 1800 秒）"
 [ -n "${PERSONA_SETTINGS:-}" ] && echo "  inbound hook: ${PERSONA_SETTINGS}（best-effort、失敗不影響 outbound）" || echo "  inbound hook: 略過"
 echo "=================================================================="
@@ -157,14 +159,14 @@ info "生成 LaunchAgent plist"
 "$PYTHON" - "$TEMPLATE" "$PLIST_DST" \
     "$PYTHON" "$SCRIPT" "$LD_PATH" "$PERSONA_PROJECT_DIR" "$STATE_DIR" \
     "$SYS_PROMPT" "$POKE_NOTIFY_CMD" "$CLAUDE_BIN" "$CLAUDE_CWD" "$LAUNCH_CWD" "$LOG_OUT" "$LOG_ERR" \
-    "$CORPUS_CONFIG" "$GATE_MODEL" "$GATE_EFFORT" "$LABEL" <<'PY'
+    "$CORPUS_CONFIG" <<'PY'
 import sys, os, tempfile
 def xesc(v):
     return (v.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
              .replace('"',"&quot;").replace("'","&apos;"))
 tmpl, dst = sys.argv[1], sys.argv[2]
 _MANAGED_ENV = {"LANG","PATH","PERSONA_PROJECT_DIR","POKE_STATE_DIR","POKE_SYSTEM_PROMPT",
-                "POKE_NOTIFY_CMD","CLAUDE_BIN","POKE_CLAUDE_CWD","POKE_CORPUS_CONFIG","POKE_MODEL","POKE_EFFORT"}
+                "POKE_NOTIFY_CMD","CLAUDE_BIN","POKE_CLAUDE_CWD","POKE_CORPUS_CONFIG"}
 if os.path.exists(dst):                          # b2 重裝：舊 plist 內手動加的 env（POKE_MIN_GAP_MIN 等）會被新範本丟棄 → 警告列出
     try:
         import plistlib
@@ -178,9 +180,8 @@ if os.path.exists(dst):                          # b2 重裝：舊 plist 內手�
         pass
 keys = ["@@PYTHON@@","@@SCRIPT@@","@@PATH@@","@@PROJECT_DIR@@","@@STATE_DIR@@","@@SYS_PROMPT@@",
         "@@POKE_NOTIFY_CMD@@","@@CLAUDE_BIN@@","@@CLAUDE_CWD@@","@@LAUNCH_CWD@@","@@LOG_OUT@@","@@LOG_ERR@@",
-        "@@CORPUS_CONFIG@@","@@MODEL@@","@@EFFORT@@","@@LABEL@@"]
-# 🔴 keys 的順序必須跟下面 argv 的順序逐項對齊 —— 插在中間會讓整排錯位，而且不會報錯
-vals = sys.argv[3:19]
+        "@@CORPUS_CONFIG@@"]
+vals = sys.argv[3:16]
 s = open(tmpl, encoding="utf-8").read()
 for k, v in zip(keys, vals):
     s = s.replace(k, xesc(v))
@@ -280,5 +281,5 @@ echo
 echo "✅ 安裝完成（outbound 已運行）。回退：INSTALL_DIR='$INSTALL_DIR' PERSONA_SETTINGS='${PERSONA_SETTINGS:-}' bash uninstall.sh"
 echo "   手動驗一次（b3：RunAtLoad 已先評估過→先清 eval-gap 免手動跑撞頻率擋變 no-op；帶齊 runtime env）："
 echo "     rm -f '$STATE_DIR/last_eval_ts'; PERSONA_PROJECT_DIR='$PERSONA_PROJECT_DIR' POKE_CLAUDE_CWD='$CLAUDE_CWD' \\"
-echo "       POKE_STATE_DIR='$STATE_DIR' POKE_CORPUS_CONFIG='$CORPUS_CONFIG' POKE_MODEL='$GATE_MODEL' POKE_EFFORT='$GATE_EFFORT' POKE_NOTIFY_CMD='$POKE_NOTIFY_CMD' '$PYTHON' '$SCRIPT'"
+echo "       POKE_STATE_DIR='$STATE_DIR' POKE_CORPUS_CONFIG='$CORPUS_CONFIG' POKE_NOTIFY_CMD='$POKE_NOTIFY_CMD' '$PYTHON' '$SCRIPT'"
 echo "   🔴 install 後必驗：gate 在 $CLAUDE_CWD 跑 claude -p 通過信任、且**真的不能用任何工具/MCP**"

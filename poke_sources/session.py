@@ -86,8 +86,25 @@ def _extract_text(content) -> str:
     return ""
 
 
+def fmt_line(role, text, ts, now=None) -> str:
+    """組一行對話。**帶時間戳**：決策模型 prompt 開頭有「現在幾點」，但每一則講於何時原本被丟掉，
+    它因此只能靠印象猜（2026-07-28 把 18:22 的訊息說成「中午」）。
+
+    當天只印 `HH:MM`、非當天補 `MM-DD`：對話 tail 動輒橫跨數小時到隔天，這種跨度下絕對時間
+    比相對時間好讀（事件 sidecar 那側跨度小、選了相對時間，見 c9e7807——兩邊差異是刻意的）。
+    時區固定台灣：prompt 第一行已經把台灣時間釘死，同一個 prompt 裡不該出現第二種時區。
+    時間戳缺／壞 → 標明「時間不明」，**不要猜**（猜出來的時間正是這次要修的錯）。"""
+    t = io.parse_iso(ts) if ts else None
+    if t is None:
+        return f"[{role} 時間不明] {text}"
+    t = t.astimezone(io.TW_TZ)
+    same_day = now is not None and t.date() == now.astimezone(io.TW_TZ).date()
+    stamp = t.strftime("%H:%M") if same_day else t.strftime("%m-%d %H:%M")
+    return f"[{role} {stamp}] {text}"
+
+
 def read_turns(path: Path, n: int):
-    """回最後 n 則 (role, text) 真對話。畸形一律跳過、絕不拋。
+    """回最後 n 則 (role, text, ts) 真對話（ts＝該則的 RFC3339 字串，缺就 None）。畸形一律跳過、絕不拋。
     濾掉 subagent 回合（isSidechain），只留真的 user／assistant 文字。"""
     turns = []
     for line in _read_tail_bytes(path, TRANSCRIPT_TAIL_BYTES).splitlines():
@@ -106,7 +123,8 @@ def read_turns(path: Path, n: int):
             text = _extract_text(msg.get("content"))
             if not text:
                 continue
-            turns.append((msg.get("role", o["type"]), text))
+            ts = o.get("timestamp")
+            turns.append((msg.get("role", o["type"]), text, ts if isinstance(ts, str) else None))
         except (ValueError, TypeError, KeyError, AttributeError):
             continue
     return turns[-n:]
@@ -126,7 +144,7 @@ def read(src, ctx):
     turns = read_turns(tp, n)
     if not turns:
         return empty()
-    lines = [f"[{r}] {t}" for r, t in turns]
+    lines = [fmt_line(r, t, ts, ctx.get("now") if ctx else None) for r, t, ts in turns]
     # 超長就從**最舊的**開始丟（保留最近幾輪；餘韻在尾巴、不在開頭）
     if len("\n".join(lines).encode("utf-8")) > cap:
         kept, used = [], 0
