@@ -22,7 +22,9 @@ import json
 import stat
 import fcntl
 import glob
+import tempfile
 import subprocess
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -62,6 +64,13 @@ SYSTEM_PROMPT_FILE  = _env_path("POKE_SYSTEM_PROMPT", str(Path(__file__).parent 
 # 沒設就是 None —— 不要讓它退化成 Path("") 也就是當前目錄，那會每輪去 open 一次「.」
 VOICE_SPEC_FILE     = (_env_path("POKE_VOICE_SPEC", "")
                        if os.environ.get("POKE_VOICE_SPEC") else None)
+# 事實的單一真相：關於使用者的穩定事實與禁用講法（習慣 / 資料空白該怎麼解讀 / 稱謂禁用詞）。
+# 刻意**不放進蒐料層**：蒐料有預算上限與優先序、料多時會被裁掉，而紅線被裁掉等於沒有；
+# 也刻意**不併進聲音細則**：那份的定位是聲音最小集、越長越像照表操課。
+# 兩份都走同一條 runtime include 管道 → poke_event 重用 build_system_prompt、事件決策模型自動同步。
+# 同樣選配，沒設就是 None（理由同上）。
+USER_FACTS_FILE     = (_env_path("POKE_USER_FACTS", "")
+                       if os.environ.get("POKE_USER_FACTS") else None)
 CLAUDE_BIN          = os.environ.get("CLAUDE_BIN", "claude")
 
 # gate `claude -p` 的 cwd：預設 $HOME（**幾乎必然已被 claude 信任**、且路徑單純→編碼可靠）。
@@ -165,6 +174,25 @@ VOICE_SPEC_MAX_BYTES = 32768      # voice SSOT 有界讀：SSOT 是小手寫檔�
 VOICE_SPEC_HEADER = (             # include 分隔頭：標明來源 SSOT + runtime include，決策模型讀得懂這段是聲音細則
     "\n\n---\n# 聲音細則（單一真相，執行時 include、改一份兩邊同步）\n\n"
 )
+USER_FACTS_HEADER = (             # 同上，第二份 include：關於他本人的穩定事實與禁用講法
+    "\n\n---\n# 關於他的穩定事實（單一真相，執行時 include）\n"
+    "🔴 這些是事實不是素材：與此衝突的話一律不要講，寧可不提。\n\n"
+)
+
+# ── 視窗參數（2026-07-29 加；ADR-004）─────────────────────────────────────────
+# 為什麼要有視窗：原本「今天」＝台灣日期，跨午夜那一刻計數歸零、去重素材退化成昨天最後 8 則。
+# 使用者在台灣時這發生在他睡覺的時段、傷害小；他出國到美國時台灣午夜落在他當地白天正中間，
+# 同樣兩件事發生在他清醒時（計數歸零＝當天可能被敲兩倍、去重退化＝重講上午講過的事）。
+# 視窗只認絕對時刻、不認日界，所以出不出國都一樣穩。**這一期刻意不碰時區**。
+DEDUP_WINDOW_H  = 36      # 去重素材：過去這麼久發過的全部訊息（取代「今天全部＋昨天最後 8 則」）
+READ_WINDOW_H   = 48      # 讀取區間：跨分區檔讀進來的範圍，需 ≥ 去重視窗
+BURST_WINDOW_H  = 4       # 短窗密度：任意連續這麼久
+BURST_MAX       = 3       # ……最多這麼多則（心跳＋事件合計）
+# N 的推導（非拍腦袋）：節奏規格是每 1.5–2.5h 一則、每日正常上緣 15 則、可發時數 = 24 - 安靜 3 = 21h。
+# 窗長 W = 1.5+2.5 = 4h（兩個中位節奏週期）；N = ceil(15 × 4 ÷ 21) = 3。
+# 地板相容性檢查：ceil(12 × 4 ÷ 21) = 3 ≤ N，所以密度上限不會讓地板在數學上達不到。
+LOG_RETENTION_H = 96      # log 分區檔保留上限（依區間推導檔案集合；實際最舊資料可能少於此值）
+LEDGER_RETENTION_H = 168  # 送出台帳保留（比 log 長：它是頻率的真實來源、寧可多留）
 
 STATE_DIR      = POKE_STATE_DIR
 LOG_DIR        = STATE_DIR / "logs"
@@ -229,6 +257,35 @@ def _ensure_state_dir() -> None:
         pass
 
 
+def open_lock(p: Path):
+    """開鎖檔：**不截斷、拒符號連結、只收正規檔**。
+
+    舊寫法 `open(p, "w")` 會截斷檔案並跟隨符號連結。鎖檔本身也絕不可原子替換——
+    兩個程序會鎖到不同的 inode，等於沒有鎖。"""
+    fd = os.open(p, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise OSError("鎖檔不是正規檔")
+    except OSError:
+        raise
+    return os.fdopen(fd, "r+")
+
+
+def _read_or_status(p: Path) -> tuple[str | None, str]:
+    """回 (內容, 狀態)，狀態 ∈ OK / ABSENT / ERROR。
+
+    🔴 **ABSENT 與 ERROR 必須分得開**。舊的 `append_poke` 走 `_read(p) or ""`，把「讀不到」
+    當成「空檔」然後整檔重寫——檔案唯寫（0200）時可實測重現：讀失敗、寫成功、整天的帳被
+    覆蓋掉、函式還回報成功。分不開就沒有任何訊號（2026-07-29 codex 對抗驗證抓到、已實測）。"""
+    try:
+        return p.read_text(encoding="utf-8", errors="replace"), "OK"
+    except FileNotFoundError:
+        return None, "ABSENT"
+    except OSError:
+        return None, "ERROR"
+
+
 def _write(p: Path, s: str) -> bool:
     try:
         _ensure_state_dir()
@@ -236,6 +293,33 @@ def _write(p: Path, s: str) -> bool:
         return True
     except OSError:
         return False
+
+
+def _write_atomic(p: Path, s: str) -> bool:
+    """同目錄暫存檔 → fsync → 原子替換。中斷不留半檔、替換失敗保留原檔。
+
+    刻意不用 `_write` 的就地覆寫：帳本類檔案寫到一半斷電會留下半份，而半份的帳
+    比沒有帳更糟（它看起來是有效的）。"""
+    tmp = None
+    try:
+        _ensure_state_dir()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".tmp_", suffix=p.name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(s)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+        tmp = None
+        return True
+    except OSError:
+        return False
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def _read_tail_bytes(path: Path, nbytes: int) -> str:
@@ -262,7 +346,13 @@ def log_path(dt: datetime) -> Path:
 
 
 def gc_old_logs(dt: datetime) -> None:
-    keep = {log_path(dt).name, log_path(dt - timedelta(days=1)).name}
+    """保留期由區間推導，不寫死「今天＋昨天」。
+
+    舊版只留兩檔：使用者出國到美國時，他的「今天＋昨天」可能橫跨三個台灣分區，
+    最舊那檔已經被刪 → 決策模型讀不到、會重講前天的題材。
+    ⚠️ 實際最舊資料可能少於 LOG_RETENTION_H（刪除單位是整個分區檔）。"""
+    keep = {log_path(dt - timedelta(days=i)).name
+            for i in range(0, LOG_RETENTION_H // 24 + 1)}
     for p in glob.glob(str(LOG_DIR / "pokes_*.log")):
         if os.path.basename(p) not in keep:
             try:
@@ -284,7 +374,7 @@ def _parse_entries(text: str) -> list[tuple[datetime, str]]:
 
 
 def read_today(dt: datetime) -> tuple[int, datetime | None, list[str]]:
-    text = _read(log_path(dt))
+    text, _st = _read_or_status(log_path(dt))
     if text is None:
         return 0, None, []
     entries = _parse_entries(text)
@@ -294,33 +384,142 @@ def read_today(dt: datetime) -> tuple[int, datetime | None, list[str]]:
     return len(entries), entries[-1][0], [t for _, t in entries]
 
 
+def read_recent(dt: datetime, hours: int) -> list[tuple[datetime, str]]:
+    """跨分區檔讀「過去 hours 小時」發過的訊息，逐筆用絕對時刻過濾、全域排序。
+
+    兩件事刻意分開：**檔案選取**只是把候選撈進來（分區是台灣日、跟視窗不對齊），
+    **逐筆過濾**才是真正的邊界。只靠檔案選取會多算整個分區檔的內容。
+    半開區間 (dt-hours, dt]：未來時刻一律排除（時鐘曾跳未來的殘留）。"""
+    lo = dt - timedelta(hours=hours)
+    out: list[tuple[datetime, str]] = []
+    for i in range(0, hours // 24 + 2):                  # +2：視窗頭尾都可能落在額外的分區
+        text, _st = _read_or_status(log_path(dt - timedelta(days=i)))
+        if not text:
+            continue
+        out.extend((ts, msg) for ts, msg in _parse_entries(text) if lo < ts <= dt)
+    out.sort(key=lambda e: e[0])
+    return out
+
+
 def append_poke(dt: datetime, msg: str) -> bool:
+    """把一則已送出的訊息寫進當日 log（內容紀錄；頻率的真實來源是台帳、不是這裡）。
+
+    🔴 讀失敗**絕不覆寫**：舊版把讀不到當成空檔，檔案唯寫時會把整天的帳洗掉還回報成功。
+    寫入走原子替換：中斷不留半檔。"""
+    p = log_path(dt)
+    existing, st = _read_or_status(p)
+    if st == "ERROR":
+        return False                                     # 讀不到就別寫——寧可缺一筆，不要毀掉整天
+    lines = [ln for ln in (existing or "").splitlines() if ENTRY_RE.match(ln)]
+    lines.append(f"{dt.isoformat(timespec='seconds')}\t{msg}")
+    header = (
+        f"# persona poke log — {dt.strftime('%Y-%m-%d')} (Asia/Taipei)\n"
+        f"# counter（由下方 entries 推導）\n"
+        f"count: {len(lines)}\n"
+        f"last_poke_ts: {lines[-1].split(chr(9), 1)[0]}\n"
+        f"---\n"
+    )
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
-        p = log_path(dt)
-        existing = _read(p) or ""
-        lines = [ln for ln in existing.splitlines() if ENTRY_RE.match(ln)]
-        lines.append(f"{dt.isoformat(timespec='seconds')}\t{msg}")
-        header = (
-            f"# persona poke log — {dt.strftime('%Y-%m-%d')} (Asia/Taipei)\n"
-            f"# counter（由下方 entries 推導）\n"
-            f"count: {len(lines)}\n"
-            f"last_poke_ts: {lines[-1].split(chr(9), 1)[0]}\n"
-            f"---\n"
-        )
-        p.write_text(header + "\n".join(lines) + "\n", encoding="utf-8")
-        return True
     except OSError:
         return False
+    return _write_atomic(p, header + "\n".join(lines) + "\n")
+
+
+# ── 送出台帳（at-most-once 標記的升級版）─────────────────────────────────────
+# 為什麼頻率要讀台帳而不是讀 log：台帳在**送出之前**寫（寫不下就整輪放棄，既有的 at-most-once
+# 語義原封不動），log 在送出之後寫。所以 log 追加失敗只會讓去重素材少一則，**不會讓頻率算錯**。
+# 舊版頻率讀 log：送出成功但 log 寫失敗 → 下一輪少算一則 → 可能超發，而且沒有任何訊號。
+# 不新增檔案：原本的單值標記檔直接升級成一行一筆。舊格式（單行時刻）解析出來就是一筆的台帳。
+LEDGER_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+\-]\d{2}:\d{2})$")
+
+
+def read_ledger() -> tuple[list[datetime], str]:
+    """回 (時刻清單, 狀態)。狀態 ERROR 代表帳不可信 —— 呼叫端要停送，不是當成零筆。
+
+    🔴 台帳**不沿用 log 那套「壞行跳過」的寬鬆解析**：log 壞一行只是少一句去重素材，
+    台帳壞一行可能代表遺失一次發送，跳過就會多發。所以任何非空畸形行一律判 ERROR、
+    停送並告警（fail-safe，同 D4 的精神：寧可漏發，不要亂發給真人）。"""
+    text, st = _read_or_status(LAST_SEND_FILE)
+    if st == "ERROR":
+        return [], "ERROR"
+    if not text:
+        return [], "OK"                                   # 沒檔＝還沒發過，正常
+    out = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        m = LEDGER_RE.match(s)
+        t = _parse_ts(m.group(1)) if m else None
+        if t is None:
+            return [], "ERROR"                            # 畸形行＝帳不可信
+        out.append(t)
+    out.sort()
+    return out, "OK"
+
+
+def _send_counter(dt: datetime, lo: datetime | None = None) -> tuple[Counter, str]:
+    """台帳與 log 的**多重集聯集**（同一時刻取兩邊出現次數的較大值），可選下界。
+
+    為什麼是聯集不是「取較大值」（整份比大小）：兩者記的是同一批送出時刻，逐時刻取聯集
+    三種情況都對——
+      正常          兩邊相同        → 正確值
+      log 追加失敗   台帳多一筆      → 台帳為準（舊版只讀 log 會少算並超發）
+      台帳剛升級     log 多好幾筆    → 兩邊合起來（整份取大值在這裡會少算：log 8 筆、
+                                       台帳 1 筆、升級後又發 2 筆但 log 寫失敗 →
+                                       max(3,8)=8，實際 10；逐時刻聯集得 10）
+
+    為什麼是**多重集**不是集合：同一秒可能有多筆（正常運作下不會——最小間隔擋著——但
+    測試與異常情境會），用集合會把它們併成一筆、天花板因此失效。"""
+    entries, st = read_ledger()
+    if st == "ERROR":
+        return Counter(), "ERROR"
+    in_range = lambda t: t <= dt and (lo is None or t > lo)          # noqa: E731
+    led = Counter(t for t in entries if in_range(t))
+    log = Counter(ts for ts, _msg in read_recent(dt, READ_WINDOW_H) if in_range(ts))
+    return led | log, "OK"                                           # `|` on Counter = 逐鍵取大
 
 
 def read_last_send() -> datetime | None:
-    s = _read(LAST_SEND_FILE)
-    return _parse_ts(s) if s is not None else None
+    entries, st = read_ledger()
+    return entries[-1] if (st == "OK" and entries) else None
 
 
 def write_last_send(dt: datetime) -> bool:
-    return _write(LAST_SEND_FILE, dt.isoformat(timespec="seconds"))
+    """追加一筆並順手裁掉過期的。讀不到既有台帳時**不寫**——否則會把整份帳洗成一筆。"""
+    entries, st = read_ledger()
+    if st == "ERROR":
+        return False
+    lo = dt - timedelta(hours=LEDGER_RETENTION_H)
+    kept = sorted(t for t in entries if t > lo)
+    kept.append(dt)
+    return _write_atomic(LAST_SEND_FILE,
+                         "\n".join(t.isoformat(timespec="seconds") for t in kept) + "\n")
+
+
+def sends_in_window(dt: datetime, hours: int) -> tuple[int, str]:
+    """(區間內送出筆數, 狀態)。半開區間 (dt-hours, dt]，未來時刻排除。"""
+    cnt, st = _send_counter(dt, dt - timedelta(hours=hours))
+    return (0, "ERROR") if st == "ERROR" else (sum(cnt.values()), "OK")
+
+
+def sends_today(dt: datetime) -> tuple[int, str]:
+    """台灣日總數（台帳 ∪ log，依時刻去重）。日界仍是台灣日——這一期刻意不碰時區。"""
+    cnt, st = _send_counter(dt)
+    if st == "ERROR":
+        return 0, "ERROR"
+    return sum(n for t, n in cnt.items() if today_str(t) == today_str(dt)), "OK"
+
+
+def burst_blocked(dt: datetime) -> bool:
+    """短窗密度上限：任意連續 BURST_WINDOW_H 小時內最多 BURST_MAX 則（心跳＋事件合計）。
+
+    這是**安全閘門、不是 pacing**：`--force` 不繞、兩個決策模型共用、送出前在鎖內重算。
+    它封的是「跨午夜拿到兩份日額度」的爆發，而不是用等值的 24 小時硬窗壓抑整個上午。
+    帳不可信時一律視為擋下（fail-safe）。"""
+    n, st = sends_in_window(dt, BURST_WINDOW_H)
+    return st == "ERROR" or n >= BURST_MAX
 
 
 def effective_last_send(dt: datetime) -> datetime | None:
@@ -386,6 +585,19 @@ def _clear_trip() -> None:
         pass
 
 
+def circuit_open_readonly(dt: datetime) -> bool:
+    """`circuit_open` 的無副作用版：判一樣的狀態，但不寫 trip、不清錯誤數。
+
+    給 --dry 用。舊版 dry 只看「錯誤數 ≥ 上限」，漏了冷卻自癒 → 冷卻已過期時
+    dry 說「熔斷中、不會送」，正式路徑其實會解除熔斷並照送。診斷跟現實相反。"""
+    if get_errors() < CIRCUIT_MAX:
+        return False
+    tt = _trip_time()
+    if tt is None or tt > dt:                                  # 正式路徑會在這裡重定錨 → 仍是 open
+        return True
+    return (dt - tt).total_seconds() <= CIRCUIT_COOLDOWN_H * 3600
+
+
 def circuit_open(dt: datetime) -> bool:
     if get_errors() < CIRCUIT_MAX:
         return False
@@ -429,8 +641,8 @@ def latest_transcript() -> Path | None:
     return poke_sources.session.latest_transcript()
 
 
-def read_tail(path: Path, n: int) -> list[tuple[str, str]]:
-    """回最後 n 則 (role, text) 真對話。"""
+def read_tail(path: Path, n: int) -> list[tuple[str, str, str | None]]:
+    """回最後 n 則 (role, text, ts) 真對話。"""
     if poke_sources is None:
         return []
     return poke_sources.session.read_turns(path, n)
@@ -439,6 +651,24 @@ def read_tail(path: Path, n: int) -> list[tuple[str, str]]:
 # ============================================================================
 # claude -p gate
 # ============================================================================
+def _rel_time(then: datetime, now: datetime) -> str:
+    """『多久以前』的人話。決策模型沒有算術義務，直接給答案。"""
+    mins = int((now - then).total_seconds() // 60)
+    if mins < 1:
+        return "剛剛"
+    if mins < 60:
+        return f"{mins} 分鐘前"
+    h, m = divmod(mins, 60)
+    return f"{h} 小時前" if m == 0 else f"{h} 小時 {m} 分前"
+
+
+def _dedup_line(item, dt: datetime) -> str:
+    """去重素材一行。吃 (時刻, 訊息) 或純字串（舊呼叫端與測試仍傳字串）。"""
+    if isinstance(item, (tuple, list)) and len(item) == 2 and isinstance(item[0], datetime):
+        return f"- [{_rel_time(item[0], dt)}] {item[1]}"
+    return f"- {item}"
+
+
 def build_prompt(tail, count, last_dt, dt, prev_msgs, corpus_text="", ig=None, y_msgs=None,
                  inject_context=None, angles=None, health_note="", convo_text=None) -> str:
     since = "（今天還沒敲過）" if last_dt is None else f"{int((dt - last_dt).total_seconds() // 60)} 分鐘前"
@@ -447,11 +677,21 @@ def build_prompt(tail, count, last_dt, dt, prev_msgs, corpus_text="", ig=None, y
     if convo_text:
         convo = convo_text
     else:
-        convo = "\n".join(f"[{r}] {t}" for r, t in tail) or "（近期沒有對話紀錄）"
+        # 排版走 session 模組同一支 fmt_line（帶時間戳）——兩條路只有預算裁法不同，格式不該分岔。
+        # 容忍 (role, text) 與 (role, text, ts) 兩種形狀：時間戳是 2026-07-29 才加的，
+        # 舊呼叫端（含既有測試）仍傳兩元組，這裡不該因為少一個欄位就整輪拋例外。
+        _norm = [(x[0], x[1], x[2] if len(x) > 2 else None) for x in tail]
+        if poke_sources is not None:
+            _lines = [poke_sources.session.fmt_line(r, t, ts, dt) for r, t, ts in _norm]
+        else:
+            _lines = [f"[{r}] {t}" for r, t, _ts in _norm]
+        convo = "\n".join(_lines) or "（近期沒有對話紀錄）"
         if len(convo) > MAX_CONTEXT_CHARS:
             convo = "…（略過較早內容）\n" + convo[-MAX_CONTEXT_CHARS:]
-    dedup = "\n".join(f"- {m}" for m in prev_msgs) or "（今天還沒敲過）"
-    if y_msgs:   # 昨天敲過的也給（跨午夜 dedup 脈絡不歸零；D-a 自由生成下去重靠脈絡、非 hash 硬閘）
+    # 去重素材帶相對時間：沒有的話「10 分鐘前」跟「35 小時前」對決策模型長得一模一樣。
+    # 相對時間在組提示詞時才算，不寫回檔案（檔案裡永遠是絕對時刻）。
+    dedup = "\n".join(_dedup_line(x, dt) for x in prev_msgs) or "（近期還沒敲過）"
+    if y_msgs:   # 舊介面相容：呼叫端若仍傳昨天那批（滾動視窗上線前的路徑）
         dedup += "\n昨天敲過的（同一件事狀態沒變就別再戳）：\n" + "\n".join(f"- {m}" for m in y_msgs[-8:])
     corpus = (corpus_text or "").strip() or "（本次沒有可用的額外脈絡）"
     ig = ig or {"status": "UNKNOWN", "today_type": None}
@@ -480,9 +720,17 @@ def build_prompt(tail, count, last_dt, dt, prev_msgs, corpus_text="", ig=None, y
     return f"""現在時間（台灣）：{dt.strftime('%Y-%m-%d %H:%M %A')}
 
 # 節奏 state
+先只看脈絡，判斷此刻有沒有一則你真的想傳給他的話（陪伴、關心、丟梗、問候都算，不必是大事）。
+**有候選之後**才用下面的數字調門檻。數字只調門檻，不替你製造話題。
+
 - 今天已主動敲：{count} 次（地板 {DAILY_FLOOR}、天花板 {DAILY_CEILING}）
 - 距上次主動敲：{since}
-- 今天已經敲過這些（別重複）：
+
+未達地板時可以放寬「本來就成立」的陪伴級訊息；但**不得因為次數落後就硬找話題、補空檔、
+追進度或連發**。地板是整日的節奏目標，不是這一輪欠著要補的額度——如果這則訊息成立的唯一
+理由是「今天還差幾則」，就不要發。硬上限由程式擋，你不用替它把關。
+
+- 最近敲過這些（**別重複**；同一件事狀態沒變就別再戳）：
 {dedup}
 
 # 手上的脈絡（下面每個 `##` 是一種料；**有什麼就是什麼，實際讀過再決定要不要用**）
@@ -505,16 +753,16 @@ def build_prompt(tail, count, last_dt, dt, prev_msgs, corpus_text="", ig=None, y
 🔴 只有整段輸出「開頭」就是 `{SEND_MARKER}` 才會送；只會取你這行、別在後面接說明/內心話。"""
 
 
-def read_voice_spec() -> str:
-    """讀聲音細則（真 include、非複製）→ 併進決策模型的 system prompt。
+def _read_include(path) -> str:
+    """讀一份 runtime include 的 SSOT 檔（真 include、非複製）→ 併進決策模型 system prompt。
     graceful：檔缺 / 讀不到 / symlink 葉 / 非正規檔 / git-crypt 密文殘骸 → 回 ""（決策模型照常跑；
-    同 inbound_sync_hook 的靜默失敗紀律，voice 讀不到絕不擋掉 poke）。
-    有界讀（VOICE_SPEC_MAX_BYTES）：SSOT 是小手寫檔、capped 防病態大檔撐爆 argv/記憶體。
+    同 inbound_sync_hook 的靜默失敗紀律，include 讀不到絕不擋掉 poke）。
+    有界讀（VOICE_SPEC_MAX_BYTES）：這些是小手寫檔、capped 防病態大檔撐爆 argv/記憶體。
     **不依賴 poke_corpus**（它可能 import 失敗為 None）→ 自帶一份路徑/密文防呆。"""
-    if not VOICE_SPEC_FILE:
-        return ""                                   # 沒設就是不用這個功能
+    if not path:
+        return ""                                   # 沒設就是不用這個功能（兩份 include 皆選配）
     try:
-        fd = os.open(VOICE_SPEC_FILE, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
         return ""                                   # 不存在 / 權限 / symlink 葉節點 → 靜默跳過
     try:
@@ -530,15 +778,32 @@ def read_voice_spec() -> str:
     return raw.decode("utf-8", errors="replace").strip()
 
 
+def read_voice_spec() -> str:
+    """聲音細則 SSOT（暱稱分層 / 開車 register / context 是調味）。"""
+    return _read_include(VOICE_SPEC_FILE)
+
+
+def read_user_facts() -> str:
+    """關於他本人的穩定事實 SSOT（通勤方式 / 位置空白怎麼解讀 / 禁用講法）。"""
+    return _read_include(USER_FACTS_FILE)
+
+
 def build_system_prompt() -> str | None:
-    """system prompt = 基底（poke_system_prompt.md）＋ 聲音細則（執行時 include）。
-    基底缺/空 → 回 None（維持原行為：不帶 --system-prompt）。voice 讀不到 → 只用基底（graceful）。"""
+    """決策模型 system prompt = 基底（poke_system_prompt.md）＋ voice SSOT ＋ 事實 SSOT（皆 runtime include）。
+    基底缺/空 → 回 None（維持原行為：不帶 --system-prompt）。include 讀不到 → 少那段、照常跑（graceful）。
+    順序：事實放最後 —— 它是約束不是風味，擺在聲音之後、離輸出最近。"""
     base = _read(SYSTEM_PROMPT_FILE)
     base = base.strip() if base else ""
     if not base:
         return None
+    out = base
     voice = read_voice_spec()
-    return base + VOICE_SPEC_HEADER + voice if voice else base
+    if voice:
+        out += VOICE_SPEC_HEADER + voice
+    facts = read_user_facts()
+    if facts:
+        out += USER_FACTS_HEADER + facts
+    return out
 
 
 def run_claude(prompt: str) -> str | None:
@@ -553,11 +818,21 @@ def run_claude(prompt: str) -> str | None:
         cmd += ["--effort", CLAUDE_EFFORT]
     env = dict(os.environ, POKE_SELF_CALL="1")
     cwd = POKE_CLAUDE_CWD if os.path.isdir(POKE_CLAUDE_CWD) else None
+    # 🔴 失敗一定要留下一行（2026-08-03）：這四種失敗以前全部靜靜回 None、stderr 直接丟掉，
+    # 於是「決策模型判斷不用講」跟「模型根本沒被問到」從外面長得一模一樣。08-03 事件決策模型連續四天
+    # 沒送，真正的原因（下游環境少 USER → 讀不到 Keychain → `Failed to authenticate: OAuth
+    # session expired and could not be refreshed`）其實一直在 stderr 噴，只是沒有人接住——
+    # 是靠比對 state 檔的 mtime 與內容才反推出來的。純增量：不動行為、不動回傳值。
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=GATE_TIMEOUT_S, env=env, cwd=cwd)
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError) as e:
+        log_failure(now_tw(), f"[GATE-CALL] {type(e).__name__}: {str(e)[:200]}")
         return None
-    return r.stdout.strip() if r.returncode == 0 else None
+    if r.returncode != 0:
+        _err = " ".join((r.stderr or "").split())[:200]
+        log_failure(now_tw(), f"[GATE-CALL] exit={r.returncode} {_err}")
+        return None
+    return r.stdout.strip()
 
 
 def parse_gate(out: str | None) -> str | None:
@@ -752,13 +1027,20 @@ def _gather_dry(dt):
 def _dry_run(dt, force, inject_context) -> int:
     """--dry：純觀察。不寫任何持久標記、不送、不跑維護（gc/watchdog/circuit 副作用全略）。
     照常蒐料 + 組 prompt + 叫決策模型，結果印 stdout；pacing/安全閘門狀態一併列（只讀不寫）。"""
-    count, log_last, prev_msgs = read_today(dt)
+    # --dry 也要走跟正常路徑同一套帳，否則 debug 工具會說謊
+    # （2026-07-29 對抗驗證實測：舊版這裡讀 log，真實狀態 3 則、密度已擋，dry 卻印「0 次／全通過」）
+    count, acct = sends_today(dt)
+    log_last = effective_last_send(dt)
+    prev_msgs = [(ts, m) for ts, m in read_recent(dt, DEDUP_WINDOW_H)]
     gates = []
+
+    blocked_by_safety = []
 
     def _mark(cond, label, safety=False):
         if not cond:
             return
         if safety:
+            blocked_by_safety.append(label)
             gates.append(f"{label}（安全骨架、--force 不繞 → 正常路徑會靜默）")
         elif force:
             gates.append(f"{label}（pacing、--force 已繞）")
@@ -766,18 +1048,21 @@ def _dry_run(dt, force, inject_context) -> int:
             gates.append(f"{label}（pacing → 正常路徑會靜默；加 --force 可繞）")
 
     _mark(in_quiet_hours(dt), "quiet-hours")
+    _mark(acct == "ERROR", "送出台帳讀不到（帳不可信）", safety=True)
     _mark(count >= DAILY_CEILING, f"daily-ceiling {count}/{DAILY_CEILING}", safety=True)
+    if acct != "ERROR":          # 帳不可信時 burst 讀出來是 0/3 卻在擋，印出來只會誤導；上一行已說明
+        _burst, _ = sends_in_window(dt, BURST_WINDOW_H)
+        _mark(burst_blocked(dt), f"burst {_burst}/{BURST_MAX}（{BURST_WINDOW_H}h 內）", safety=True)
     ls = effective_last_send(dt)
     _mark(ls is not None and (dt - ls).total_seconds() < MIN_GAP_MIN * 60, "min-gap 未到")
     le = read_last_eval()
     _mark(le is not None and 0 <= (dt - le).total_seconds() < EVAL_GAP_MIN * 60, "eval-gap 未到")
-    _mark(get_errors() >= CIRCUIT_MAX, "circuit 已熔斷", safety=True)
+    _mark(circuit_open_readonly(dt), "circuit 已熔斷", safety=True)   # 與正式路徑同判定（含冷卻自癒）
 
     corpus_text, ig, ig_max = _gather_dry(dt)
     tp = latest_transcript()
     tail = read_tail(tp, TAIL_TURNS) if tp else []
-    y_msgs = read_today(dt - timedelta(days=1))[2]
-    out = run_claude(build_prompt(tail, count, log_last, dt, prev_msgs, corpus_text, ig, y_msgs, inject_context))
+    out = run_claude(build_prompt(tail, count, log_last, dt, prev_msgs, corpus_text, ig, None, inject_context))
 
     _igt = ig.get("today_type")
     print("===== persona poke — DRY RUN（不送、不寫狀態）=====")
@@ -798,7 +1083,13 @@ def _dry_run(dt, force, inject_context) -> int:
             r = f"對了 IG 今天那篇（{ig['today_type']}）還沒發喔"
             if len(msg) + len(r) + 4 <= MAX_POKE_CHARS:
                 final = f"{msg} —— {r}"
-        print(f"會送出：{final}")
+        # 安全閘門已經擋下時不能印「會送出」——那正是 --dry 說謊的另一種形狀
+        # （2026-07-29 對抗驗證：帳不可信時，上面列了阻擋原因、下面照樣印「會送出」）。
+        if blocked_by_safety:
+            print(f"正常路徑**不會送**（被安全骨架擋下：{'、'.join(blocked_by_safety)}）")
+            print(f"（決策模型這輪的候選內容：{final}）")
+        else:
+            print(f"會送出：{final}")
         if final != msg:
             print("（↑含 code 端 IG 保底句；gate 若已自然提到 IG 就不會有這句）")
     print("=================================================")
@@ -821,9 +1112,18 @@ def _main(force=False, dry=False, inject_context=None) -> int:
         return 0
 
     gc_old_logs(dt)
-    count, log_last, prev_msgs = read_today(dt)
+    count, acct = sends_today(dt)              # 頻率讀台帳（送出前寫）、不讀 log（送出後寫）
+    log_last = effective_last_send(dt)         # 「距上次」也走台帳：log 追加失敗時它才不會失準
+    recent = read_recent(dt, DEDUP_WINDOW_H)   # 去重素材：過去 36h 全部，取代「今天＋昨天最後 8 則」
+    prev_msgs = [(ts, m) for ts, m in recent]
 
+    if acct == "ERROR":                        # 帳不可信 → 停送（fail-safe），別當成零筆繼續發
+        log_failure(dt, "[LEDGER-UNREADABLE] 送出台帳讀不到 → 本輪停送（查 state dir 權限）")
+        _setup_alert_once(dt)
+        return 0
     if count >= DAILY_CEILING:
+        return 0
+    if burst_blocked(dt):                      # 安全閘門：--force 也不繞
         return 0
     last_send = effective_last_send(dt)
     if last_send is not None and (dt - last_send).total_seconds() < MIN_GAP_MIN * 60 and not force:
@@ -848,9 +1148,8 @@ def _main(force=False, dry=False, inject_context=None) -> int:
             # 還是佔位符（未配置／測試）不吵：那是「還沒接上」、不是「斷鏈」。
             corpus_alert_once(dt, "persona poke：讀不到 persona 對話（pin 斷鏈？查 PERSONA_PROJECT_DIR / 活體 cwd）。gate 仍會發、但沒對話脈絡。", "session")
         tail = read_tail(tp, TAIL_TURNS) if tp else []
-    y_msgs = read_today(dt - timedelta(days=1))[2]   # 昨天已敲（GC 本就留昨天檔）→ 跨日去重脈絡
-
-    out = run_claude(build_prompt(tail, count, log_last, dt, prev_msgs, corpus_text, ig, y_msgs,
+    # y_msgs 已由 36h 滾動視窗取代（prev_msgs 本身就跨午夜）→ 不再另外讀昨天那一檔。
+    out = run_claude(build_prompt(tail, count, log_last, dt, prev_msgs, corpus_text, ig, None,
                                   inject_context, angles, health_note, corpus_convo))
     if out is None:
         bump_error_and_maybe_alert(dt)   # 失敗不記 last_eval → 下個 heartbeat 重試（熔斷快偵測 outage）
@@ -866,6 +1165,8 @@ def _main(force=False, dry=False, inject_context=None) -> int:
     # 重取 send_dt：長流程（Opus xhigh）可能跨午夜/跨進安靜時段 → 過期就 drop（codex P1-5）
     send_dt = now_tw()
     if in_quiet_hours(send_dt) or today_str(send_dt) != today_str(dt):
+        return 0
+    if burst_blocked(send_dt):         # 鎖內重算：長流程期間事件決策模型可能已經發過（安全閘門）
         return 0
 
     if not write_last_send(send_dt):   # at-most-once：寫不下標記就不送
@@ -929,7 +1230,7 @@ def main(argv=None) -> int:
             return 0
     try:
         _ensure_state_dir()
-        lf = open(LOCK_FILE, "w")
+        lf = open_lock(LOCK_FILE)
     except OSError:
         _setup_alert_once(now_tw())   # 一天一則、不 48/日 風暴
         return 0

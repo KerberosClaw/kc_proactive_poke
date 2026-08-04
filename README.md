@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-271%20local%20checks-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-340%2B%20local%20checks-brightgreen.svg)](tests/)
 [![No dependencies](https://img.shields.io/badge/dependencies-none-lightgrey.svg)](#what-youll-need)
 
 [正體中文](README_zh.md)
@@ -148,9 +148,10 @@ persona_corpus.py         read-only dump of the current context, for humans or t
 inbound_sync_hook.py      replay what was sent back into the live persona so it isn't lost
 install.sh / uninstall.sh install / one-command rollback
 examples/                 the shape each source should emit; a sample notify script
-tests/                    271 regression checks
+tests/                    340+ regression checks
 docs/ARCHITECTURE.md      full design
-docs/adr/                 three decision records
+docs/adr/                 four decision records
+docs/TRAVEL_QUIET_HOURS.md shifting quiet hours while the user travels
 scripts/leak_scan.py      pre-publish leak scan (self-tests before it trusts itself)
 .github/workflows/        CI: runs the suite and the leak scan on every push
 ```
@@ -161,7 +162,7 @@ scripts/leak_scan.py      pre-publish leak scan (self-tests before it trusts its
 for f in tests/run_poketest*.sh; do bash "$f"; done
 ```
 
-271 checks, all local mocks: no network, no real data, **no messages sent**. That last one
+340+ checks, all local mocks: no network, no real data, **no messages sent**. That last one
 isn't boilerplate — this thing messages a real human, so a test suite that actually sent
 would turn one full run into a harassment campaign.
 

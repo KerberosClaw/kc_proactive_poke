@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-271%20local%20checks-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-340%2B%20local%20checks-brightgreen.svg)](tests/)
 [![No dependencies](https://img.shields.io/badge/dependencies-none-lightgrey.svg)](#你需要準備什麼)
 
 [English](README.md)
@@ -129,9 +129,10 @@ persona_corpus.py         把料撈出來給人或給常駐人格看（唯讀）
 inbound_sync_hook.py      把發過的訊息回灌常駐人格，讓它接得上
 install.sh / uninstall.sh 安裝 / 一鍵回退
 examples/                 各來源要倒出的形狀、送出管道範例
-tests/                    回歸測試（271 條）
+tests/                    回歸測試（340+ 條）
 docs/ARCHITECTURE.md      全景設計
-docs/adr/                 三份決策紀錄
+docs/adr/                 四份決策紀錄
+docs/TRAVEL_QUIET_HOURS.md 出國期間把安靜時段位移過去的程序
 scripts/leak_scan.py      發布前的外洩掃描（會先自我測試，確認自己沒壞才相信結果）
 .github/workflows/        CI：每次推送跑全套測試 + 外洩掃描
 ```
@@ -142,7 +143,7 @@ scripts/leak_scan.py      發布前的外洩掃描（會先自我測試，確認
 for f in tests/run_poketest*.sh; do bash "$f"; done
 ```
 
-271 條，純本地 mock：無網路、不碰真實資料、**不送任何訊息**。最後那條不是客套話——
+340+ 條，純本地 mock：無網路、不碰真實資料、**不送任何訊息**。最後那條不是客套話——
 這是一個會主動傳訊息給真人的東西，測試要是會送出去，跑一次全套就等於連環騷擾。
 
 ## 安全須知

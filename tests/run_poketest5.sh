@@ -68,7 +68,14 @@ import plistlib,os;d=plistlib.load(open('$T2/fh/Library/LaunchAgents/local.proac
 assert d['WorkingDirectory']=='$T2/fh', d['WorkingDirectory']
 g=d['EnvironmentVariables']['POKE_CLAUDE_CWD']; assert os.path.basename(g)=='gc' and g!='$T2/fh', g
 lo=d['StandardOutPath']; assert 'Library/Logs' in lo and 'persona_poke' not in lo, lo   # log 不在 state dir
+# 🔴 gate 的 model/effort 絕不進 plist：env 優先序在 JSON 之上，填了就會永遠蓋掉設定檔的 gate
+# 區塊，之後改 JSON 換模型會靜默無效（2026-07-29：模板與 install.sh 曾填 claude-opus-4-8，
+# 而 ROADMAP 早就宣稱已移除；目標機 那次剛好沒被填到才沒中招）。
+e=d['EnvironmentVariables']
+assert 'POKE_MODEL' not in e and 'POKE_EFFORT' not in e, sorted(e)
+assert 'POKE_QUIET_START' not in e and 'POKE_QUIET_END' not in e, sorted(e)   # 同理：會讓出國改安靜時段失效
 print('  ✅ WorkingDirectory=\$HOME 穩定、gate cwd env 分離(canonical)、log 在穩定路徑')
+print('  ✅ plist 不含 model/effort/quiet env（不蓋掉設定檔）')
 "
 echo "== C18 phase B 失敗（壞 settings）不拆掉已運行的 outbound（B4 P1）=="
 echo '{}' > "$T2/s18.json"; : > "$T2/lc"

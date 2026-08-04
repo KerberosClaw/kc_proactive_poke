@@ -52,11 +52,8 @@
         <!-- 蒐料層 config（JSON 絕對路徑）；空＝停用蒐料、只用 session 尾巴 -->
         <key>POKE_CORPUS_CONFIG</key>
         <string>@@CORPUS_CONFIG@@</string>
-        <!-- gate model / reasoning effort（使用者定：Opus 4.8 / xhigh） -->
-        <key>POKE_MODEL</key>
-        <string>@@MODEL@@</string>
-        <key>POKE_EFFORT</key>
-        <string>@@EFFORT@@</string>
+        <!-- 決策模型用哪個 model / reasoning effort 不寫在這裡：走蒐料 config 的 `gate` 區塊，
+             改完下一輪 tick 就生效、不用重載 launchd。寫在兩個地方遲早會不一致。 -->
     </dict>
 
     <!-- log 放**穩定路徑**（不放可被清的 state dir）：state dir 被刪時 launchd 仍能開 log、job 照起、poke_tick 自建 state dir 自癒 -->

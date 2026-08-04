@@ -115,6 +115,32 @@ mkev arrival 公司 2; python3 poke_event.py
 [ "$(sent_count)" = "0" ] || { echo "  ❌ 天花板沒擋住"; exit 1; }
 echo "  ✅ 共用天花板擋住"
 
+echo "== E6b 🔴 短窗密度已滿 → 事件仍要送得出去（事件刻意不吃 burst_blocked）=="
+# 心跳決策模型每 MIN_GAP_MIN 就想講一次，四小時的窗它自己就把 BURST_MAX 格填滿。事件若共用
+# 同一個籃子就永遠排不到位子——實測 2026-07-30 18:14 之後整整四天沒送出過任何一則事件，
+# 期間事件照常落檔、水位照常推進，每一則都停在那道閘門前、連模型都沒被叫過。
+# 這條鎖住「事件不吃共用短窗密度」這個決定：把 burst_blocked 加回 poke_event.py 就會紅。
+reset; mkdir -p "$T/state/logs"
+python3 - <<'PY'
+import os, sys
+from datetime import datetime, timedelta, timezone
+sys.path.insert(0, os.getcwd())
+import poke_tick as pt
+TW = timezone(timedelta(hours=8)); now = datetime.now(TW)
+d = os.path.join(os.environ["POKE_STATE_DIR"], "logs"); os.makedirs(d, exist_ok=True)
+# 剛好把短窗填滿（BURST_MAX 則全落在 BURST_WINDOW_H 內），但總量遠低於 DAILY_CEILING
+step = (pt.BURST_WINDOW_H * 60) // (pt.BURST_MAX + 1)
+lines = [(now - timedelta(minutes=step * (i + 1))).isoformat(timespec="seconds") + "\t心跳訊息%d" % i
+         for i in range(pt.BURST_MAX)]
+open(os.path.join(d, "pokes_%s.log" % now.strftime("%Y%m%d")), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+# 前置條件自檢：沒有這行，這條測試在「短窗其實沒滿」時會假綠
+assert pt.burst_blocked(now) is True, "前置條件不成立：短窗密度應該是滿的"
+assert pt.sends_today(now)[0] < pt.DAILY_CEILING, "前置條件不成立：不該同時撞到總天花板"
+PY
+mkev arrival 公司 2; python3 poke_event.py
+[ "$(sent_count)" = "1" ] || { echo "  ❌ 短窗密度把事件擋掉了（burst_blocked 被加回來了？）"; exit 1; }
+echo "  ✅ 短窗密度滿了，事件照樣送得出去"
+
 echo "== E7 自己的最小間隔未到 → 不送 =="
 reset; mkev arrival 公司 2; python3 poke_event.py
 [ "$(sent_count)" = "1" ] || { echo "  ❌ 第一則沒送"; exit 1; }

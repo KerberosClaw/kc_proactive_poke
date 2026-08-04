@@ -453,8 +453,11 @@ captured = []
 p.run_claude = lambda pr: (captured.append(pr), "<<NO_POKE>>")[1]
 p.notify = lambda e, t: True
 p._main()
-assert captured and "昨天那則話題測試" in captured[0] and "昨天敲過的" in captured[0], captured[0][:200] if captured else captured
-print("  ✅ K26 昨天已敲清單進 prompt（跨日 soft dedup）")
+# 2026-07-29：去重改成 36h 滾動視窗，昨天那則直接落在視窗內（不再靠「昨天敲過的」那段標題），
+# 而且帶相對時間（決策模型原本分不出 10 分鐘前與 35 小時前）。原意不變：跨日的已敲內容要進脈絡。
+assert captured and "昨天那則話題測試" in captured[0], captured[0][:200] if captured else captured
+assert "24 小時前" in captured[0], captured[0][:400]
+print("  ✅ K26 昨天已敲進 prompt（36h 滾動視窗、帶相對時間）")
 PY
 
 echo "===== Round 2 修復回歸（K27–K38）====="
