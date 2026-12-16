@@ -70,9 +70,15 @@ flowchart LR
 - 一支送訊息的可執行檔——收 `<emoji> <文字>`、回 0 算成功。
   範例在 [`examples/notify-example.sh`](examples/notify-example.sh)，換聊天軟體＝換這支
 
+**時區固定在 UTC+8。** 日界、安靜時段（預設 03:00–06:00）、每日上限與提示詞裡的時間，
+一律用 `poke_tick.py` 寫死的 UTC+8，不看系統時區。你不在 UTC+8 的話，設定檔 `pacing` 的
+`quiet_start_h`／`quiet_end_h` 要先換算成 UTC+8 的鐘點再填，換算方法見
+[`docs/TRAVEL_QUIET_HOURS.md`](docs/TRAVEL_QUIET_HOURS.md)。
+
 ## 最短路徑
 
 ```bash
+mkdir -p ~/.config/proactive-poke
 cp poke_corpus_config.example.json ~/.config/proactive-poke/config.json
 $EDITOR ~/.config/proactive-poke/config.json     # 把路徑換成你自己的、刪掉用不到的來源
 $EDITOR poke_system_prompt.md                    # 🔴 這步才是重點，見下
@@ -83,7 +89,9 @@ POKE_CORPUS_CONFIG=~/.config/proactive-poke/config.json \
 bash install.sh
 ```
 
-還不想裝排程就先跑一次看看。下面這兩個**都不會送出任何東西**，可以放心：
+裝排程前可以先試下面兩個指令，兩者都不會傳訊息。
+`--dry` 不寫評估與送出標記，仍會呼叫一次決策模型，將來源內容交給你設定的模型。
+模型失敗時可能寫入或裁短 `delivery_failures.log`。詳見[安全須知](#安全須知)。
 
 ```bash
 POKE_CORPUS_CONFIG=... python3 poke_tick.py --dry --force
@@ -108,6 +116,23 @@ python3 persona_corpus.py --list     # 各來源現在健不健康
 它比你更知道自己講話什麼樣子——那些你講不出來但一看就知道對不對的細節（開場習慣、
 什麼時候該閉嘴、哪種玩笑接得住哪種接不住），它自己描述得比你準。你負責審，
 它負責寫。
+
+## 決策模型的輸出契約
+
+改人格設定、換模型或換 CLI 之前先看這段。程式只用下面這幾條判斷要不要送，
+每一條都寫死在 [`tests/run_poketest14.sh`](tests/run_poketest14.sh)：
+
+- 輸出去掉頭尾空白後，**開頭必須正好是 `POKE:`**（大小寫敏感、半形冒號）。
+  前面多一個字、引號、粗體或程式碼框，都算不是。
+- **只取 `POKE:` 那一行。** 後面的行一律丟掉，不會送出，不會寫進紀錄，也不會被解析。
+  訊息要寫在 `POKE:` 同一行；那行是空的就不送。
+- 行內連續空白併成一個，控制字元會拿掉。超過 300 字整則丟掉，不截斷。
+- 其他任何輸出（`<<NO_POKE>>`、空輸出、只有空白）都是「這輪不講話」，算一次完成的評估，不算失敗。
+- 只有 CLI 非 0 退出、逾時或找不到執行檔才算失敗：不送，並計入熔斷（連續 5 次就停 6 小時）。
+
+所以想讓模型先推理，或輸出多行的結構化結果時，`POKE:` 那行一定要放在最前面。
+放在後面的話，每一輪都會被當成不講話，也不會有錯誤訊息；唯一的訊號是連續 10 小時
+沒送出時發出的 🟡 提醒（一天最多一次）。事件路徑（`poke_event.py`）用的是同一套規則。
 
 ## 附的九個來源是範例，不是規格
 
@@ -145,6 +170,7 @@ for f in tests/run_poketest*.sh; do bash "$f"; done
 
 340+ 條，純本地 mock：無網路、不碰真實資料、**不送任何訊息**。最後那條不是客套話——
 這是一個會主動傳訊息給真人的東西，測試要是會送出去，跑一次全套就等於連環騷擾。
+安裝與移除的測試也用假的 `launchctl`，不會動到你已經裝好的排程。
 
 ## 安全須知
 

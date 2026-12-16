@@ -81,9 +81,17 @@ luck.
   See [`examples/notify-example.sh`](examples/notify-example.sh). Changing chat app =
   change that one script.
 
+**The clock is fixed to UTC+8.** Day boundaries, quiet hours (03:00–06:00 by default), daily
+limits and the time shown in the prompt all use the UTC+8 offset hard-coded in
+`poke_tick.py`, not your system timezone. If you live elsewhere, convert your quiet hours to
+UTC+8 before setting `quiet_start_h` / `quiet_end_h` under `pacing` in the config;
+[`docs/TRAVEL_QUIET_HOURS.md`](docs/TRAVEL_QUIET_HOURS.md) (in Chinese) walks through the
+conversion.
+
 ## Quick start
 
 ```bash
+mkdir -p ~/.config/proactive-poke
 cp poke_corpus_config.example.json ~/.config/proactive-poke/config.json
 $EDITOR ~/.config/proactive-poke/config.json   # your paths; delete sources you don't have
 $EDITOR poke_system_prompt.md                  # 🔴 this is the real work — see below
@@ -94,8 +102,10 @@ POKE_CORPUS_CONFIG=~/.config/proactive-poke/config.json \
 bash install.sh
 ```
 
-Not ready to install a scheduler? Take it for a spin first. **Neither of these sends
-anything:**
+Try the commands below before installing a scheduler. Neither sends messages.
+`--dry` skips evaluation and delivery markers but calls the configured model once.
+That model sees your source material. A model failure can write to or trim
+`delivery_failures.log`. See the [security notice](#security-notice).
 
 ```bash
 POKE_CORPUS_CONFIG=... python3 poke_tick.py --dry --force
@@ -125,6 +135,30 @@ It knows its own voice better than you can articulate it. The parts you can't pu
 words but recognise instantly when they're wrong — how it opens, when it shuts up, which
 jokes it can catch and which it can't — it describes those more accurately than you will.
 You review; it writes.
+
+## The decision model's output contract
+
+Read this before you edit the persona prompt, swap models, or swap CLIs. These are the only
+rules the code uses to decide whether to send, and each one is pinned in
+[`tests/run_poketest14.sh`](tests/run_poketest14.sh):
+
+- After trimming leading and trailing whitespace, the output must **start with exactly
+  `POKE:`** (case-sensitive, ASCII colon). A leading word, quote, bold marker or code fence
+  means it doesn't.
+- **Only the `POKE:` line is used.** Every following line is discarded: not sent, not
+  logged, not parsed. Put the message on the same line as `POKE:`; if that line is empty,
+  nothing is sent.
+- Runs of whitespace collapse to one space and control characters are removed. Anything
+  over 300 characters is dropped whole, not truncated.
+- Any other output (`<<NO_POKE>>`, empty output, whitespace only) means "stay quiet this
+  round". It counts as a completed evaluation, not a failure.
+- Only a non-zero exit, a timeout or a missing executable counts as a failure: nothing is
+  sent, and it feeds the circuit breaker (5 in a row pauses it for 6 hours).
+
+So if you want the model to reason first, or to emit a multi-line structured result, the
+`POKE:` line has to come first. Put it anywhere else and every round silently becomes "stay
+quiet"; the only signal is the once-a-day 🟡 alert after 10 hours without a message. The
+event path (`poke_event.py`) follows the same rules.
 
 ## The nine bundled sources are examples, not a spec
 
@@ -164,7 +198,8 @@ for f in tests/run_poketest*.sh; do bash "$f"; done
 
 340+ checks, all local mocks: no network, no real data, **no messages sent**. That last one
 isn't boilerplate — this thing messages a real human, so a test suite that actually sent
-would turn one full run into a harassment campaign.
+would turn one full run into a harassment campaign. The install and uninstall tests also
+use a stand-in `launchctl`, so a job you've already installed keeps running.
 
 ## Security notice
 
