@@ -89,9 +89,9 @@ POKE_CORPUS_CONFIG=~/.config/proactive-poke/config.json \
 bash install.sh
 ```
 
-還不想裝排程就先跑一次看看。下面這兩個**都不會傳訊息，也不寫任何狀態**，可以放心。
-只是 `--dry` 仍會照常呼叫一次決策模型，你設定的來源內容會送到你接的那個 LLM
-（見[安全須知](#安全須知)）：
+裝排程前可以先試下面兩個指令，兩者都不會傳訊息。
+`--dry` 不寫評估與送出標記，仍會呼叫一次決策模型，將來源內容交給你設定的模型。
+模型失敗時可能寫入或裁短 `delivery_failures.log`。詳見[安全須知](#安全須知)。
 
 ```bash
 POKE_CORPUS_CONFIG=... python3 poke_tick.py --dry --force

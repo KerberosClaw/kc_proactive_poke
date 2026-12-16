@@ -102,9 +102,10 @@ POKE_CORPUS_CONFIG=~/.config/proactive-poke/config.json \
 bash install.sh
 ```
 
-Not ready to install a scheduler? Take it for a spin first. **Neither of these messages
-anyone or writes any state.** `--dry` does still call the decision model once, so whatever
-your sources contain goes to the LLM you've configured (see [Security notice](#security-notice)):
+Try the commands below before installing a scheduler. Neither sends messages.
+`--dry` skips evaluation and delivery markers but calls the configured model once.
+That model sees your source material. A model failure can write to or trim
+`delivery_failures.log`. See the [security notice](#security-notice).
 
 ```bash
 POKE_CORPUS_CONFIG=... python3 poke_tick.py --dry --force

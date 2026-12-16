@@ -32,9 +32,13 @@ def ck(cond, label, detail=""):
 # 假模型：記一次呼叫、原樣印出 FAKE_OUT 檔的內容、用 FAKE_RC 當退出碼
 CLAUDE = TMP / "claude"
 CLAUDE.write_text('#!/bin/bash\necho x >> "$FAKE_CALLS"\ncat "$FAKE_OUT"\nexit "${FAKE_RC:-0}"\n')
-# 假送出管道：一行一則，<emoji>\t<文字>
+# 每次呼叫保存一個 JSON 陣列，完整保留參數內的換行與定位字元。
 NOTIFY = TMP / "notify"
-NOTIFY.write_text('#!/bin/bash\nprintf "%s\\t%s\\n" "$1" "$2" >> "$SENT"\n')
+NOTIFY.write_text('''#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["SENT"], "a", encoding="utf-8") as stream:
+    print(json.dumps(sys.argv[1:], ensure_ascii=False), file=stream)
+''', encoding="utf-8")
 for p in (CLAUDE, NOTIFY):
     p.chmod(0o755)
 PROJ = TMP / "proj"
@@ -89,8 +93,8 @@ def sent(d):
     p = d / "sent"
     if not p.exists():
         return []
-    rows = [ln.split("\t", 1) for ln in p.read_text(encoding="utf-8").splitlines()]
-    return [r[1] for r in rows if len(r) == 2 and r[0] == EMOJI]
+    rows = [json.loads(ln) for ln in p.read_text(encoding="utf-8").split("\n") if ln]
+    return [text for emoji, text in rows if emoji == EMOJI]
 
 
 def errors(d):
@@ -105,6 +109,12 @@ def evaluated(d):
 def logged(d):
     return "".join(p.read_text(encoding="utf-8") for p in (d / "state" / "logs").glob("pokes_*.log")) \
         if (d / "state" / "logs").exists() else ""
+
+
+probe, probe_env = fresh()
+sample = "一\nPOKE: 二\t三"
+subprocess.run([str(NOTIFY), EMOJI, sample], env=probe_env, check=True)
+ck(sent(probe) == [sample], "假通知保留完整多行參數")
 
 
 print("== poketest14：決策模型輸出契約（輪詢 poke_tick.py）==")
