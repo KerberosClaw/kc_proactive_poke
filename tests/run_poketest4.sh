@@ -9,6 +9,10 @@ printf '#!/usr/bin/env bash\necho "<<NO_POKE>>"\n' > "$T/bin/claude_skip"
 printf '#!/usr/bin/env bash\necho "POKE: 在幹嘛啦"\n' > "$T/bin/claude_poke"
 printf '#!/usr/bin/env bash\necho "$1|$2" >> "$NOTIFYLOG"\nexit 0\n' > "$T/bin/notify_ok"
 printf '#!/usr/bin/env bash\nexit 1\n' > "$T/bin/notify_fail"
+# 假的 launchctl（C6 會跑 uninstall.sh）：uninstall 停排程用的是固定 label 與目前使用者的
+# 登入網域，跟 $HOME 無關。沒有這支替身，測試會把本機已安裝、正在跑的 job 停掉，
+# 而且那行錯誤被吞掉，測試照樣全綠。
+printf '#!/usr/bin/env bash\nexit 0\n' > "$T/bin/launchctl"
 chmod +x "$T/bin/"*
 export PERSONA_PROJECT_DIR="$T/proj" POKE_STATE_DIR="$T/state" POKE_SYSTEM_PROMPT="$SRC/poke_system_prompt.md" \
        POKE_QUIET_START=0 POKE_QUIET_END=0 POKE_CLAUDE_CWD="$T"

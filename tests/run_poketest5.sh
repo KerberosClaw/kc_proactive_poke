@@ -5,6 +5,9 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 mkdir -p "$T/bin" "$T/proj9"
 printf '#!/usr/bin/env bash\necho "$1|$2" >> "$NOTIFYLOG"\nexit 0\n' > "$T/bin/notify_ok"
 printf '#!/usr/bin/env bash\necho "<<NO_POKE>>"\n' > "$T/bin/claude_skip"
+# 假的 launchctl（C13 會跑 uninstall.sh）：理由同 run_poketest4.sh 的 C6，
+# 沒有它，測試會停掉本機已安裝、正在跑的 job。
+printf '#!/usr/bin/env bash\nexit 0\n' > "$T/bin/launchctl"
 chmod +x "$T/bin/"*
 
 echo "== C7 read_tail 只讀檔尾（>1MB 檔、early 排除、recent 保留）=="

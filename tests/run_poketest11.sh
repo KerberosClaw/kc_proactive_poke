@@ -32,7 +32,12 @@ chmod +x "$T/claude_silent"
 
 export POKE_STATE_DIR="$T/state" POKE_EVENT_DIR="$T/events" \
        POKE_NOTIFY_CMD="$T/notify" CLAUDE_BIN="$T/claude" \
-       POKE_CORPUS_CONFIG="" POKE_QUIET_START=3 POKE_QUIET_END=6
+       POKE_CORPUS_CONFIG="" POKE_QUIET_START=0 POKE_QUIET_END=0
+# 安靜時段關掉（start==end），結果才不會隨執行的時刻改變；E8 自己把安靜時段設成整天。
+
+# 程式的日界固定在 UTC+8（poke_tick.TW），不看本機時區。檔名與計數要用同一個日期，
+# 不能用 `date +%Y%m%d`：本機不在 UTC+8 時（例如 CI 跑在 UTC）會差一天。
+twday() { python3 -c 'from datetime import datetime, timedelta, timezone; print(datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d"))'; }
 
 mkev() {   # mkev <kind> <name> <分鐘前> [dwell_s] [received_at 序號]
   python3 - "$@" <<'PY'
@@ -56,7 +61,9 @@ with open(os.path.join(d, "events_%s.jsonl" % now.strftime("%Y%m%d")), "a", enco
 PY
 }
 # 只數真正的 poke：🔴/🟡 是告警，本來就該送、不算敲人
-sent_count() { if [ -f "$T/sent.txt" ]; then grep -v "^[🔴🟡]" "$T/sent.txt" | wc -l | tr -d " "; else echo 0; fi; }
+# 用兩個完整前綴、不用 `[🔴🟡]` 字元集：locale 不是 UTF-8 時字元集會逐 byte 比對，
+# 這幾個 emoji 開頭的 byte 相同，正常的 poke 也會被當成告警濾掉。
+sent_count() { if [ -f "$T/sent.txt" ]; then grep -v -e "^🔴" -e "^🟡" "$T/sent.txt" | wc -l | tr -d " "; else echo 0; fi; }
 reset() { rm -rf "$T/sent.txt" "$T/events/"*.jsonl "$T/state"; mkdir -p "$T/state"; }
 
 echo "== E1 沒有事件檔 → 不送 =="
@@ -96,7 +103,7 @@ python3 poke_event.py
 echo "  ✅ 不同地點放行"
 
 echo "== E5 自己的每日額度用完 → 不送 =="
-reset; printf '%s\t99' "$(date +%Y%m%d)" > "$T/state/event_poke_count"
+reset; printf '%s\t99' "$(twday)" > "$T/state/event_poke_count"
 mkev arrival 公司 2; python3 poke_event.py
 [ "$(sent_count)" = "0" ] || { echo "  ❌ 額度用完還送"; exit 1; }
 echo "  ✅ 自己的額度擋住"
@@ -104,12 +111,20 @@ echo "  ✅ 自己的額度擋住"
 echo "== E6 共用總天花板已滿 → 不送（安全骨架共用）=="
 reset; mkdir -p "$T/state/logs"
 python3 - <<'PY'
-import os
-from datetime import datetime, timedelta, timezone
-TW = timezone(timedelta(hours=8)); now = datetime.now(TW)
+import os, sys
+from datetime import timedelta
+sys.path.insert(0, os.getcwd())
+import poke_tick as pt
+now = pt.now_tw()
 d = os.path.join(os.environ["POKE_STATE_DIR"], "logs"); os.makedirs(d, exist_ok=True)
-lines = [(now - timedelta(minutes=i * 5)).isoformat(timespec="seconds") + "\t舊訊息%d" % i for i in range(40)]
-open(os.path.join(d, "pokes_%s.log" % now.strftime("%Y%m%d")), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+# 全部留在 UTC+8 的今天：每則往前 1 秒，最早不早於今天 00:00。
+# （舊寫法每則往前 5 分鐘排 40 則，凌晨 3 點多以前跑會有一段落到昨天，天花板沒滿、測試假紅。）
+day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+lines = [max(now - timedelta(seconds=i), day_start).isoformat(timespec="seconds") + "\t舊訊息%d" % i
+         for i in range(pt.DAILY_CEILING)]
+open(os.path.join(d, "pokes_%s.log" % pt.today_str(now)), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+# 前置條件自檢：天花板真的滿了，這條才有在測東西
+assert pt.sends_today(now)[0] >= pt.DAILY_CEILING, "前置條件不成立：每日總上限尚未填滿"
 PY
 mkev arrival 公司 2; python3 poke_event.py
 [ "$(sent_count)" = "0" ] || { echo "  ❌ 天花板沒擋住"; exit 1; }
@@ -208,7 +223,7 @@ PY
 echo "== E13 畸形事件行（壞 JSON / 舊 schema / 缺欄位）→ 跳過不炸 =="
 reset
 printf 'not json\n{"schema_version":99,"kind":"arrival","name":"X","received_at":"2026-07-25T10:00:00+08:00"}\n{"schema_version":1,"kind":"bogus","name":"Y","received_at":"2026-07-25T10:00:00+08:00"}\n' \
-  > "$T/events/events_$(date +%Y%m%d).jsonl"
+  > "$T/events/events_$(twday).jsonl"
 python3 poke_event.py
 [ "$(sent_count)" = "0" ] || { echo "  ❌ 畸形事件竟然觸發送出"; exit 1; }
 echo "  ✅ 畸形行全跳過、未崩潰"
